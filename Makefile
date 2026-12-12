@@ -5,7 +5,7 @@ CROSS_COMPILE := $(patsubst %gcc,%,$(FOUND))
 endif
 CC := $(CROSS_COMPILE)gcc
 SYSROOT = $(shell $(CC) -print-sysroot)
-CFLAGS = -std=gnu99 -O3 -Wall -marm -mcpu=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard -I$(SYSROOT)/usr/include/SDL
+CFLAGS = -std=gnu99 -O3 -Wall -marm -mcpu=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard -DDEFAULT_FLIP=1 -I$(SYSROOT)/usr/include/SDL
 LDLIBS = -lSDL -lm -lpthread
 
 zombierun: src/main.c

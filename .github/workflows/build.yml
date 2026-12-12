@@ -1,0 +1,14 @@
+name: Build
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  miyoo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cross-compile for Miyoo Mini
+        run: docker run --rm -v "$PWD":/root/workspace ghcr.io/onionui/miyoomini-toolchain:latest /bin/bash -c "cd /root/workspace && make package"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ZombieRun-miyoo
+          path: dist/
+          if-no-files-found: error

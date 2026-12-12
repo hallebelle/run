@@ -1,0 +1,446 @@
+/* Step 4: 60 fps, split frame timing, stress test (Y), pre-rendered zombie sprites. */
+#include <SDL.h>
+#include <time.h>
+#include <unistd.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+#ifndef DEFAULT_FLIP
+#define DEFAULT_FLIP 0
+#endif
+#define W 640
+#define H 480
+#define HOR 200          /* horizon line, also the aim height */
+#define F 400.0f         /* focal length in pixels */
+#define EYE 1.6f         /* camera height, metres */
+#define FAR_Z 45.0f
+#define ZN 14
+#define SPEED 4.0f       /* run speed, m/s */
+#define MAG 8
+#define MAX_SPARE 32
+#define FRAME_US 16667   /* 60 fps */
+
+typedef struct { float x, z, flash, fall, phase; int hp, type; } Zombie;
+
+/* Pre-rendered sprites (see tools/). Each has 4 mip levels; frames 0-7 walk, 8-11 fall. */
+#define SPR_TYPES 3
+#define SPR_LEVELS 4
+#define SPR_FRAMES 12
+typedef struct {
+    int w[SPR_LEVELS], h[SPR_LEVELS];
+    float cw, ch, foot;                          /* canvas width, height and foot offset, metres */
+    Uint32 *px[SPR_LEVELS][SPR_FRAMES];          /* bit 24 set = transparent */
+} Sprite;
+static Sprite spr[SPR_TYPES];
+static int spr_ok = 0;
+typedef struct {
+    Zombie zed[ZN];
+    float camx, dist, time, hurt, cool, reload, kick, boxx, boxz, over;
+    int hearts, mag, spare;
+} Game;
+
+static Game g;
+static unsigned char tex[64][64];
+static Uint32 pal[H - HOR][16];
+static SDL_Surface *buf;
+static int flip = DEFAULT_FLIP, best = 0, stress = 0;
+static const int SKY[3] = {120, 128, 132};
+
+static long long now_us(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000000LL + t.tv_nsec / 1000;
+}
+
+static float rnd(float a, float b) { return a + (b - a) * (rand() / (float)RAND_MAX); }
+static Uint32 rgb(int r, int gr, int b) { return SDL_MapRGB(buf->format, r, gr, b); }
+
+static Uint32 fogged(int r, int gr, int b, float z) {
+    float f = z / FAR_Z; if (f > 1) f = 1;
+    return rgb(r + (SKY[0] - r) * f, gr + (SKY[1] - gr) * f, b + (SKY[2] - b) * f);
+}
+
+/* Every draw call rotates its own coordinates, so no separate rotate pass is needed. */
+static void rect(int x, int y, int w, int h, Uint32 c) {
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > W) w = W - x;
+    if (y + h > H) h = H - y;
+    if (w <= 0 || h <= 0) return;
+    SDL_Rect r = { flip ? W - x - w : x, flip ? H - y - h : y, w, h };
+    SDL_FillRect(buf, &r, c);
+}
+
+static void sky(void) {
+    for (int y = 0; y <= HOR; y += 8) {
+        float t = y / (float)HOR;
+        rect(0, y, W, y + 8 > HOR ? HOR + 1 - y : 8, rgb(70 + 50 * t, 78 + 50 * t, 88 + 44 * t));
+    }
+}
+
+/* Half horizontal resolution: one texture lookup per two pixels. */
+static void ground(float camx) {
+    for (int y = HOR + 1; y < H; y++) {
+        float z = EYE * F / (y - HOR);
+        const Uint32 *c = pal[y - HOR];
+        float step = z / F * 32.0f;
+        int du = (int)(step * 65536);
+        unsigned u = (unsigned)(int)((camx * 16.0f - 160 * step + 4096) * 65536);
+        int v = (int)((g.dist + z) * 16.0f) & 63;
+        Uint32 *p = (Uint32 *)((Uint8 *)buf->pixels + (flip ? H - 1 - y : y) * buf->pitch);
+        int i = flip ? W - 2 : 0, d = flip ? -2 : 2;
+        for (int x = 0; x < W / 2; x++, u += du, i += d) p[i] = p[i + 1] = c[tex[v][(u >> 16) & 63]];
+    }
+}
+
+static int load_sprites(void) {
+    SDL_PixelFormat *pf = buf->format;
+    /* The blend below assumes 8-bit channels with green in the middle byte. */
+    if (pf->BitsPerPixel != 32 || pf->Gmask != 0xFF00 || (pf->Rmask | pf->Bmask) != 0xFF00FF) return 0;
+    for (int t = 0; t < SPR_TYPES; t++) {
+        char name[64];
+        snprintf(name, sizeof name, "assets/zombie%d.zs", t);
+        FILE *f = fopen(name, "rb");
+        if (!f) return 0;
+        unsigned short hd[7]; char magic[4];
+        if (fread(magic, 1, 4, f) != 4 || memcmp(magic, "ZS01", 4) || fread(hd, 2, 7, f) != 7 ||
+            hd[0] != SPR_FRAMES || hd[3] != SPR_LEVELS) { fclose(f); return 0; }
+        Sprite *sp = &spr[t];
+        sp->cw = hd[4] / 1000.0f; sp->ch = hd[5] / 1000.0f; sp->foot = hd[6] / 1000.0f;
+        for (int l = 0; l < SPR_LEVELS; l++) {
+            sp->w[l] = hd[1] >> l; sp->h[l] = hd[2] >> l;
+            int n = sp->w[l] * sp->h[l];
+            for (int fr = 0; fr < SPR_FRAMES; fr++) {
+                unsigned short *raw = malloc(n * 2);
+                Uint32 *out = malloc(n * 4);
+                if (!raw || !out || fread(raw, 2, n, f) != (size_t)n) { fclose(f); return 0; }
+                for (int i = 0; i < n; i++) {
+                    unsigned c = raw[i];
+                    if (c == 0xF81F) { out[i] = 0x01000000; continue; }
+                    unsigned r = (c >> 11) << 3 | (c >> 13), gr = ((c >> 5) & 63) << 2 | ((c >> 5) & 63) >> 4, b = (c & 31) << 3 | (c & 31) >> 2;
+                    out[i] = (r << pf->Rshift) | (gr << pf->Gshift) | (b << pf->Bshift);
+                }
+                free(raw);
+                sp->px[l][fr] = out;
+            }
+        }
+        fclose(f);
+    }
+    return 1;
+}
+
+/* Scaled sprite draw: picks the smallest mip level that is still big enough, samples nearest,
+   blends toward the fog colour by fa/256, and writes rotated if the picture is flipped. */
+static void sprite(const Sprite *sp, int frame, int cx, int foot, float s, int fa, Uint32 fogc) {
+    static int xmap[1024];
+    int dw = (int)(sp->cw * s + .5f), dh = (int)(sp->ch * s + .5f);
+    if (dw < 2 || dh < 2 || dw > 1000) return;
+    int x0 = cx - dw / 2, y0 = foot + (int)(sp->foot * s) - dh;
+    int xa = x0 < 0 ? -x0 : 0, xb = x0 + dw > W ? W - x0 : dw;
+    int ya = y0 < 0 ? -y0 : 0, yb = y0 + dh > H ? H - y0 : dh;
+    if (xa >= xb || ya >= yb) return;
+    int l = 0;
+    while (l + 1 < SPR_LEVELS && sp->h[l + 1] >= dh) l++;
+    const Uint32 *src = sp->px[l][frame];
+    int sw = sp->w[l], sh = sp->h[l];
+    int xs = (sw << 16) / dw, ys = (sh << 16) / dh;
+    for (int x = xa; x < xb; x++) xmap[x] = (int)(((long long)x * xs) >> 16);
+    unsigned inv = 256 - fa, frb = (fogc & 0xFF00FF) * fa, fg = (fogc & 0xFF00) * fa;
+    int step = flip ? -1 : 1;
+    for (int y = ya; y < yb; y++) {
+        const Uint32 *row = src + (int)(((long long)y * ys) >> 16) * sw;
+        int yy = y0 + y, xx = x0 + xa;
+        Uint32 *d = (Uint32 *)((Uint8 *)buf->pixels + (flip ? H - 1 - yy : yy) * buf->pitch) + (flip ? W - 1 - xx : xx);
+        if (fa == 0) {
+            for (int x = xa; x < xb; x++, d += step) { Uint32 c = row[xmap[x]]; if (!(c >> 24)) *d = c; }
+        } else {
+            for (int x = xa; x < xb; x++, d += step) {
+                Uint32 c = row[xmap[x]];
+                if (c >> 24) continue;
+                Uint32 rb = (((c & 0xFF00FF) * inv + frb) >> 8) & 0xFF00FF;
+                Uint32 gg = (((c & 0xFF00) * inv + fg) >> 8) & 0xFF00;
+                *d = rb | gg;
+            }
+        }
+    }
+}
+
+#define R(dx, up, w, h, c) rect(cx + (int)((dx) * s), foot - (int)((up) * s), (int)((w) * s), (int)((h) * s), c)
+static void zombie(const Zombie *q, float camx) {
+    if (spr_ok) {
+        static const float rate[SPR_TYPES] = {5.0f, 4.0f, 7.0f};   /* walk frames per second */
+        float s = F / q->z, f = q->z / FAR_Z;
+        int fr = q->hp > 0 ? (int)(g.time * rate[q->type] + q->phase) & 7
+                           : 8 + (q->fall * 4 / 0.6f > 3 ? 3 : (int)(q->fall * 4 / 0.6f));
+        int fa = (int)((f > 1 ? 1 : f) * 256), cx = W / 2 + (int)((q->x - camx) * s);
+        Uint32 fogc = rgb(SKY[0], SKY[1], SKY[2]);
+        if (q->flash > 0) { fogc = rgb(150, 30, 25); fa = 150; }
+        sprite(&spr[q->type], fr, cx, HOR + (int)(EYE * s), s, fa, fogc);
+        return;
+    }
+    float s = F / q->z, k = 1 - q->fall * 1.6f;      /* k shrinks the body as it falls */
+    if (k < 0.12f) k = 0.12f;
+    int cx = W / 2 + (int)((q->x - camx) * s);
+    int foot = HOR + (int)(EYE * s);
+    Uint32 skin = fogged(105, 115, 90, q->z), shirt = fogged(45, 48, 55, q->z), leg = fogged(28, 28, 32, q->z);
+    if (q->flash > 0) skin = shirt = rgb(150, 30, 25);
+    R(-0.22f, 0.85f * k, 0.17f, 0.85f * k, leg);
+    R(0.05f, 0.85f * k, 0.17f, 0.85f * k, leg);
+    cx += (int)(sinf(g.time * 4 + q->x * 3) * 0.06f * s);
+    R(-0.27f, 1.50f * k, 0.54f, 0.68f * k, shirt);
+    R(-0.40f, 1.45f * k, 0.12f, 0.68f * k, skin);
+    R(0.28f, 1.45f * k, 0.12f, 0.68f * k, skin);
+    R(-0.14f, 1.80f * k, 0.28f, 0.29f * k, skin);
+}
+
+static void ammobox(float camx) {
+    float s = F / g.boxz;
+    int cx = W / 2 + (int)((g.boxx - camx) * s), foot = HOR + (int)(EYE * s);
+    R(-0.3f, 0.35f, 0.6f, 0.35f, fogged(190, 150, 40, g.boxz));
+    R(-0.3f, 0.24f, 0.6f, 0.08f, fogged(60, 45, 20, g.boxz));
+}
+#undef R
+
+static void text(const char *t, int x, int y, int sz) {
+    static const char *chars = "0123456789ABDEGIMNOPRSTVF.";
+    static const unsigned short font[] = {075557,026227,071747,071717,055711,074717,074757,071111,075757,075717,
+        075755,065656,065556,074747,074557,072227,057755,065555,075557,075744,065655,074717,072222,055552,074744,000002};
+    for (; *t; t++, x += sz * 4) {
+        const char *p = strchr(chars, *t);
+        if (!p) continue;
+        for (int i = 0; i < 15; i++)
+            if (font[p - chars] & (1 << (14 - i)))
+                rect(x + (i % 3) * sz, y + (i / 3) * sz, sz, sz, rgb(235, 235, 235));
+    }
+}
+
+static void center(const char *t, int y, int sz) { text(t, (W - (int)strlen(t) * sz * 4 + sz) / 2, y, sz); }
+
+static void heart(int x, int y, int full) {
+    static const unsigned char row[6] = {0x36, 0x7F, 0x7F, 0x3E, 0x1C, 0x08};
+    Uint32 c = full ? rgb(215, 40, 45) : rgb(50, 40, 45);
+    for (int j = 0; j < 6; j++)
+        for (int i = 0; i < 7; i++)
+            if (row[j] & (64 >> i)) rect(x + i * 4, y + j * 4, 4, 4, c);
+}
+
+/* Placeholder pistol seen from behind; the grip runs off the bottom edge. */
+static void pistol(void) {
+    int y = 350 + (int)(sinf(g.time * 9) * 5) + (int)(g.kick * 220);
+    if (g.reload > 0) y += (int)(sinf(g.reload / 1.2f * 3.14159f) * 120);
+    if (g.kick > 0.07f) {
+        rect(296, y - 46, 48, 40, rgb(255, 170, 50));
+        rect(308, y - 62, 24, 62, rgb(255, 235, 150));
+    }
+    rect(298, y, 44, 70, rgb(70, 72, 78));       /* slide */
+    rect(304, y, 32, 70, rgb(96, 100, 108));
+    rect(316, y - 8, 8, 10, rgb(40, 40, 44));    /* front sight */
+    rect(292, y + 70, 56, 30, rgb(45, 46, 50));  /* frame */
+    rect(300, y + 100, 40, H, rgb(32, 30, 30));  /* grip */
+}
+
+static void reset(void) {
+    memset(&g, 0, sizeof g);
+    g.hearts = 3; g.mag = MAG; g.spare = 2 * MAG;
+    g.boxz = 30; g.boxx = rnd(-3, 3);
+    for (int i = 0; i < ZN; i++) {
+        g.zed[i].x = rnd(-6, 6); g.zed[i].z = 14 + i * (FAR_Z - 14) / ZN; g.zed[i].hp = 2;
+        g.zed[i].type = rand() % SPR_TYPES; g.zed[i].phase = rnd(0, 8);
+    }
+}
+
+static void respawn(Zombie *q) {
+    q->z = FAR_Z - rnd(0, 3); q->x = g.camx + rnd(-6, 6);
+    q->hp = 2; q->fall = q->flash = 0;
+    q->type = rand() % SPR_TYPES; q->phase = rnd(0, 8);
+}
+
+static void reload(void) {
+    if (g.reload <= 0 && g.mag < MAG && g.spare > 0) g.reload = 1.2f;
+}
+
+/* The nearest zombie lined up with the centre dot takes the hit. */
+static void fire(void) {
+    if (g.cool > 0 || g.reload > 0) return;
+    if (g.mag == 0) { reload(); return; }
+    g.mag--; g.cool = 0.3f; g.kick = 0.12f;
+    Zombie *hit = NULL;
+    for (int i = 0; i < ZN; i++) {
+        Zombie *q = &g.zed[i];
+        if (q->hp > 0 && q->z < 30 && fabsf(q->x - g.camx) < 0.45f && (!hit || q->z < hit->z)) hit = q;
+    }
+    if (!hit) return;
+    hit->hp -= fabsf(hit->x - g.camx) < 0.18f ? 2 : 1;   /* dead centre = headshot */
+    hit->flash = 0.1f;
+}
+
+static void save_best(void) {
+    FILE *f = fopen("best.txt", "w");
+    if (f) { fprintf(f, "%d\n", best); fclose(f); }
+}
+
+static void update(float dt, int steer, int shot) {
+    g.time += dt; g.dist += SPEED * dt;
+    g.camx += steer * 3.5f * dt;
+    if (g.camx > 5) g.camx = 5;
+    if (g.camx < -5) g.camx = -5;
+    if (g.cool > 0) g.cool -= dt;
+    if (g.kick > 0) g.kick -= dt;
+    if (g.hurt > 0) g.hurt -= dt;
+    if (g.reload > 0 && (g.reload -= dt) <= 0) {
+        int n = MAG - g.mag < g.spare ? MAG - g.mag : g.spare;
+        g.mag += n; g.spare -= n;
+    }
+    for (int i = 0; i < ZN; i++) {
+        Zombie *q = &g.zed[i];
+        if (q->flash > 0) q->flash -= dt;
+        if (q->hp <= 0) {
+            q->fall += dt; q->z -= SPEED * dt;
+            if (q->fall > 0.6f || q->z < 1) respawn(q);
+            continue;
+        }
+        q->z -= (SPEED + 0.6f) * dt;
+        if (stress && q->z < 3) { q->z = 12 + rnd(0, 3); q->x = g.camx + rnd(-3, 3); continue; }  /* stay close, never hit */
+        if (q->z < 15) q->x += (g.camx > q->x ? 0.3f : -0.3f) * dt;
+        if (q->z < 1.0f) {
+            if (fabsf(q->x - g.camx) < 0.55f && g.hurt <= 0) {
+                g.hurt = 1.5f;
+                if (--g.hearts == 0) {
+                    g.over = 0.001f;
+                    if ((int)g.dist > best) { best = (int)g.dist; if (!shot) save_best(); }
+                }
+            }
+            respawn(q);
+        }
+    }
+    g.boxz -= SPEED * dt;
+    if (g.boxz < 1.0f) {
+        if (fabsf(g.boxx - g.camx) < 0.8f) {
+            g.spare += MAG;
+            if (g.spare > MAX_SPARE) g.spare = MAX_SPARE;
+        }
+        g.boxz = FAR_Z + rnd(0, 20); g.boxx = g.camx + rnd(-3, 3);
+    }
+}
+
+static int farther(const void *a, const void *b) {
+    float d = ((const Zombie *)b)->z - ((const Zombie *)a)->z;
+    return (d > 0) - (d < 0);
+}
+
+static void draw(int fps, const int *t) {
+    char s[32];
+    float camx = g.camx + (g.hurt > 1.1f ? sinf(g.hurt * 90) * 0.12f : 0);  /* shake */
+    sky();
+    ground(camx);
+    qsort(g.zed, ZN, sizeof *g.zed, farther);
+    int boxed = g.boxz >= FAR_Z;                    /* hidden until inside view distance */
+    for (int i = 0; i < ZN; i++) {
+        if (!boxed && g.boxz > g.zed[i].z) { ammobox(camx); boxed = 1; }
+        zombie(&g.zed[i], camx);
+    }
+    if (!boxed) ammobox(camx);
+    pistol();
+    rect(317, HOR - 3, 6, 6, rgb(230, 60, 50));
+    if (g.hurt > 1.1f) {
+        Uint32 red = rgb(150, 20, 20);
+        rect(0, 0, W, 14, red); rect(0, H - 14, W, 14, red);
+        rect(0, 0, 14, H, red); rect(W - 14, 0, 14, H, red);
+    }
+    for (int i = 0; i < 3; i++) heart(16 + i * 36, 16, i < g.hearts);
+    snprintf(s, sizeof s, "%d", (int)g.dist);  center(s, 16, 5);
+    snprintf(s, sizeof s, "%d", fps);          text(s, W - 52, 16, 4);
+    static const char *lab = "DBFTM";
+    for (int i = 0; i < 5; i++) {      /* draw, blit, flip, total, worst; in 0.1 ms steps */
+        snprintf(s, sizeof s, "%c %d.%d", lab[i], t[i] / 10, t[i] % 10);
+        text(s, W - 12 * (int)strlen(s), 44 + i * 18, 3);
+    }
+    if (stress) center("STRESS", 60, 4);
+    snprintf(s, sizeof s, "%d  %d", g.mag, g.spare);  text(s, W - 140, H - 42, 5);
+    if (g.over > 0) {
+        center("GAME OVER", 120, 10);
+        snprintf(s, sizeof s, "DIST %d", (int)g.dist); center(s, 200, 6);
+        snprintf(s, sizeof s, "BEST %d", best);        center(s, 245, 6);
+        if (g.over > 1) center("PRESS A", 310, 5);
+    }
+}
+
+int main(int argc, char **argv) {
+    int shot = argc > 2 && !strcmp(argv[1], "--shot") ? atoi(argv[2]) : 0;
+    if (SDL_Init(SDL_INIT_VIDEO)) return 1;
+    SDL_Surface *screen = SDL_SetVideoMode(W, H, 32, SDL_SWSURFACE);
+    if (!screen) return 1;
+    SDL_ShowCursor(SDL_DISABLE);
+    buf = SDL_CreateRGBSurface(SDL_SWSURFACE, W, H, 32, screen->format->Rmask,
+                               screen->format->Gmask, screen->format->Bmask, 0);
+    if (!buf) return 1;
+    for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++) tex[y][x] = rand() % 16;
+    for (int y = 1; y < H - HOR; y++)
+        for (int i = 0; i < 16; i++) pal[y][i] = fogged(30 + i * 3, 34 + i * 3, 20 + i * 2, EYE * F / y);
+    spr_ok = load_sprites();
+    FILE *f = fopen("best.txt", "r");
+    if (f) { if (fscanf(f, "%d", &best) != 1) best = 0; fclose(f); }
+    reset();
+
+    int run = 1, pause = 0, frames = 0, fps = 0, count = 0, wmax = 0;
+    long long acc[4] = {0};
+    int t[5] = {0};
+    long long last = now_us(), mark = last, next = last;
+
+    while (run) {
+        long long start = now_us();
+        float dt = shot ? 1 / 60.0f : (start - last) / 1e6f; last = start;
+        if (dt > 0.1f) dt = 0.1f;
+
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {
+            if (e.type == SDL_QUIT) run = 0;
+            if (e.type != SDL_KEYDOWN) continue;
+            SDLKey key = e.key.keysym.sym;
+            if (key == SDLK_ESCAPE) run = 0;                       /* MENU */
+            if (key == SDLK_RETURN) pause = !pause;                /* START */
+            if (key == SDLK_RCTRL) flip = !flip;                   /* SELECT */
+            if (key == SDLK_LALT) stress = !stress;                /* Y */
+            if (pause) continue;
+            int a = key == SDLK_SPACE || key == SDLK_t;            /* A or R1 */
+            if (g.over > 0) { if (a && g.over > 1) reset(); continue; }
+            if (a) fire();
+            if (key == SDLK_LCTRL) reload();                       /* B */
+        }
+        Uint8 *k = SDL_GetKeyState(NULL);
+        if (shot && frames % 40 == 20 && g.over <= 0) fire();
+        if (!pause) {
+            if (g.over > 0) g.over += dt;
+            else update(dt, k[SDLK_RIGHT] - k[SDLK_LEFT], shot);
+        }
+
+        long long a = now_us();
+        draw(fps, t);
+        long long b = now_us();
+        SDL_BlitSurface(buf, NULL, screen, NULL);
+        long long c = now_us();
+        SDL_Flip(screen);
+        long long now = now_us();
+        acc[0] += b - a; acc[1] += c - b; acc[2] += now - c; acc[3] += now - start;
+        if (now - start > wmax) wmax = (int)(now - start);
+        count++;
+        if (now - mark >= 1000000) {
+            fps = (int)(count * 1000000LL / (now - mark));
+            for (int i = 0; i < 4; i++) t[i] = (int)(acc[i] / count / 100), acc[i] = 0;
+            t[4] = wmax / 100; wmax = 0;
+            count = 0; mark = now;
+        }
+        if (shot && ++frames == shot) { SDL_SaveBMP(buf, "shot.bmp"); run = 0; }
+        /* Fixed 16.667 ms schedule; a late frame is made up on the next one. */
+        next += FRAME_US;
+        if (next - now > 0) usleep((useconds_t)(next - now));
+        else next = now;
+    }
+    SDL_FreeSurface(buf);
+    SDL_Quit();
+    return 0;
+}

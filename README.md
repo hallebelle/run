@@ -1,6 +1,6 @@
 # Zombie Run
 
-A first-person endless zombie runner for the **Miyoo Mini v4** (Onion OS), written in C with SDL 1.2.
+A first-person endless zombie runner for the **Miyoo Mini v4** (Onion OS), written in C with SDL 1.2. Still in Early Test Build, many button will not work and many bug will possibly show in game.
 
 ![Open field](screenshots/field.png)
 

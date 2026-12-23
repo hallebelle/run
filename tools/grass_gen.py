@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""Open field sprites -> assets/grass.zs. Frames 0-5 dry grass, 6-7 hay bales, 8-9 fence posts."""
+import os, random, struct, sys, math
+from PIL import Image, ImageDraw
+W, H, S, PPM, LV = 192, 134, 3, 96, 4
+R = random.Random(31)
+base = (H - 4) * S
+
+def c(rgb, k): return tuple(int(v * k) for v in rgb) + (255,)
+
+def grass(d, dense):
+    for _ in range(dense):
+        x = R.gauss(W / 2, W / 6) * S
+        h = R.uniform(.18, .62) * PPM * S * max(.4, 1 - abs(x / S - W / 2) / W * 1.3)
+        lean = R.uniform(-.45, .45) * h
+        k = R.uniform(.45, 1.0)
+        b = base - R.uniform(0, .07) * PPM * S
+        pts = [(x, b), (x + lean * .3, b - h * .6), (x + lean, b - h)]
+        d.line(pts[:2], fill=c((82, 74, 60), k), width=2 * S)
+        d.line(pts[1:], fill=c((128, 118, 92), k), width=S)
+        if R.random() < .08:
+            d.ellipse([pts[2][0] - S, pts[2][1] - 3 * S, pts[2][0] + S, pts[2][1] + 3 * S], fill=c((140, 128, 100), k))
+
+def bale(d):
+    cx, r = W / 2 * S, .66 * PPM * S
+    cy = base - r * .94
+    d.rounded_rectangle([cx - r * .9, cy - r, cx + r * 1.35, cy + r * .94], radius=r * .5, fill=c((52, 46, 38), 1))
+    d.ellipse([cx - r * 1.15, cy - r, cx + r * .75, cy + r * .95], fill=c((76, 66, 50), 1))
+    for i in range(700):
+        a, q = R.uniform(0, 6.283), r * math.sqrt(R.random()) * .93
+        x, y = cx - r * .2 + math.cos(a) * q, cy + math.sin(a) * q
+        k = .65 + .6 * max(0, math.cos(a + .8)) * q / r
+        d.line([x, y, x - math.sin(a) * 7 * S, y + math.cos(a) * 7 * S], fill=c((96, 86, 66), k), width=S)
+    d.arc([cx - r * 1.15, cy - r, cx + r * .75, cy + r * .95], 250, 20, fill=(150, 156, 172, 255), width=2 * S)
+    grass(d, 45)
+
+def post(d):
+    x, top, lean = W / 2 * S, base - R.uniform(1.0, 1.25) * PPM * S, R.uniform(-9, 9) * S
+    d.line([x, base, x + lean, top], fill=c((58, 50, 42), 1), width=9 * S)
+    d.line([x + 4 * S, base, x + lean + 4 * S, top], fill=c((124, 128, 142), 1), width=S)
+    grass(d, 40)
+
+frames = []
+for i in range(10):
+    im = Image.new('RGBA', (W * S, H * S), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    if i < 6: grass(d, 110 + i * 12)
+    elif i < 8: bale(d)
+    else: post(d)
+    frames.append(im.resize((W, H), Image.LANCZOS))
+
+def pack(im):
+    out = bytearray()
+    for r, g, b, a in im.getdata():
+        v = 0xF81F
+        if a >= 110:
+            v = (r >> 3) << 11 | (g >> 2) << 5 | (b >> 3)
+            if v == 0xF81F: v ^= 1
+        out += struct.pack('<H', v)
+    return out
+
+with open(os.path.join(sys.argv[1], 'grass.zs'), 'wb') as f:
+    f.write(b'ZS01' + struct.pack('<7H', len(frames), W, H, LV, W * 1000 // PPM, H * 1000 // PPM, 1000 * 4 // PPM))
+    for l in range(LV):
+        for im in frames:
+            f.write(pack(im.resize((W >> l, H >> l), Image.BOX) if l else im))

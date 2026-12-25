@@ -82,29 +82,6 @@ Zombie Run is an Onion **port** (since 1.51).
 
 **Coming from 1.50 or older** (the Apps version): copy `best.txt`, `best_hard.txt`, `options.txt` and `fov.txt` (those that exist) from `App/ZombieRun` to `Roms/PORTS/Games/ZombieRun`, then delete `App/ZombieRun`.
 
-## Build
-
-On GitHub, every push builds the port: download the `ZombieRun-miyoo` artifact from the Actions run, unzip it and copy `Roms` to the SD card.
-
-For the device, you need an ARM hard-float cross compiler (`arm-linux-gnueabihf-gcc`) with SDL 1.2 in its sysroot:
-
-```sh
-make package
-```
-
-To play or test on a Linux PC (needs the SDL 1.2 development package):
-
-```sh
-make desktop
-./zombierun-desktop
-```
-
-On PC: arrows steer and move, Space = A, Left Ctrl = B, T = R1, Left Alt = Y, Enter = START, Esc = MENU.
-
-## Performance switches
-
-Set these before `./zombierun` in `launch.sh`.
-
 | Setting | Effect |
 |---|---|
 | `PERFLOG=1` | Writes frame rate and timings to `log.txt` every 2 seconds |
@@ -122,11 +99,6 @@ Set these before `./zombierun` in `launch.sh`.
 | `.github/workflows/` | GitHub build |
 | `pkg/` | Onion port shortcut, launcher and list picture (`icon.png`, made by `tools/icon_gen.py`) |
 | `CHANGELOG.md` | Version history and notes |
-
-## Zombie attacks
-This can only happen at the edges of the run area.
-
-Dodge close past a zombie and, about 2.5 m away, it stops, leans and turns toward you, then stretches its whole arm out from the shoulder on your side: an open hand that grabs. Give it more than about a metre, or cross to its other side.
 
 ![A zombie reaching](screenshots/reach.png)
 

@@ -1,13 +1,31 @@
 name: Build
-on: [push, pull_request, workflow_dispatch]
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
 jobs:
   miyoo:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Cross-compile for Miyoo Mini
-        run: docker run --rm -v "$PWD":/root/workspace ghcr.io/onionui/miyoomini-toolchain:latest /bin/bash -c "cd /root/workspace && make package"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/checkout@v7
+
+      - name: Build the Onion port
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE":/root/workspace -w /root/workspace \
+            ghcr.io/onionui/miyoomini-toolchain:latest make package
+
+      - name: Check the package
+        run: |
+          file dist/Roms/PORTS/Games/ZombieRun/zombierun | grep -E 'ELF 32-bit.*ARM'
+          test -f "dist/Roms/PORTS/Shortcuts/Action/Zombie Run.port"
+          test -f "dist/Roms/PORTS/Imgs/Zombie Run.png"
+
+      - uses: actions/upload-artifact@v7
         with:
           name: ZombieRun-miyoo
           path: dist/
